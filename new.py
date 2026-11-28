@@ -141,6 +141,121 @@ GEAR_COLOR_HOVER = (255, 255, 255)
 
 pygame.init()
 pygame.display.set_caption("ChessBotV Rewrite")
+# --- Window + taskbar icon ---
+# Pygame's default window shows the SDL logo. ``logo.ico`` sits beside the
+# script, so load it from here and hand the same surface to the taskbar
+# through the OS-specific hooks: SDL2 builds a window-class icon on Windows
+# but the taskbar button follows AppUserModelID, so set both.
+WINDOW_ICON_PATH = os.path.join(SCRIPT_DIR, "logo.ico")
+_window_icon_surface = None
+
+
+def _load_window_icon():
+    """Return a 32-bit surface for ``logo.ico``, or ``None`` if unusable.
+
+    Pillow is tried first: pygame's own ICO reader only understands a few
+    bitmap flavours and rejects the PNG-compressed 256 px frame that most
+    modern ``.ico`` files (including this repo's) are built from. Pillow
+    decodes every frame, so pick the one closest to a 32 px taskbar icon
+    instead of letting SDL downscale a 256 px image that also carries a
+    different frame's palette.
+    """
+    path = WINDOW_ICON_PATH
+    if not os.path.isfile(path):
+        return None
+
+    def _to_surface(pil_image):
+        pil_image = pil_image.convert("RGBA")
+        return pygame.image.frombytes(
+            pil_image.tobytes(), pil_image.size, "RGBA"
+        ).convert_alpha()
+
+    try:
+        from PIL import Image as _Image
+
+        with _Image.open(path) as source:
+            sizes = []
+            try:
+                sizes = sorted(source.ico.sizes())
+            except Exception:
+                sizes = []
+            if sizes:
+                preferred = min(sizes, key=lambda size: abs(size[0] - 32))
+                source.size = preferred
+            return _to_surface(source.copy())
+    except Exception:
+        pass
+    # Fall back to pygame's loader for any icon Pillow cannot read.
+    try:
+        image = pygame.image.load(path)
+        if image.get_alpha() is not None:
+            return image.convert_alpha()
+        return image.convert(32)
+    except Exception:
+        return None
+
+
+def _apply_window_icon():
+    """Set the window icon on every platform we can reach.
+
+    ``set_icon`` covers the window; Windows keeps a separate taskbar button
+    icon, which follows the window class created at init time. SDL picks the
+    class icon up from ``set_icon`` when it is called before the first flip,
+    and ``SetCurrentProcessExplicitAppUserModelID`` stops the shell from
+    grouping the app under python.exe with the default Python icon.
+    """
+    global _window_icon_surface
+    try:
+        _window_icon_surface = _load_window_icon()
+    except Exception:
+        _window_icon_surface = None
+    if _window_icon_surface is None:
+        return False
+    try:
+        pygame.display.set_icon(_window_icon_surface)
+    except Exception:
+        return False
+    if os.name == "nt":
+        # A stable AppUserModelID gives the process its own taskbar entry, so
+        # the window icon above is the one Windows shows instead of python's.
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "ChessBotV.Rewrite"
+            )
+        except Exception:
+            pass
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            hwnd = pygame.display.get_wm_info().get("window")
+            if hwnd:
+                # ICON_BIG = 1, ICON_SMALL = 0. Load both from the .ico so
+                # the title bar and Alt-Tab agree with the taskbar.
+                WM_SETICON = 0x0080
+                LR_LOADFROMFILE = 0x0010
+                LR_DEFAULTSIZE = 0x0040
+                load_image = user32.LoadImageW
+                load_image.restype = wintypes.HANDLE
+                for index in (0, 1):
+                    handle = load_image(
+                        None,
+                        ctypes.c_wchar_p(WINDOW_ICON_PATH),
+                        1,  # IMAGE_ICON
+                        0,
+                        0,
+                        LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                    )
+                    if handle:
+                        user32.SendMessageW(
+                            wintypes.HWND(hwnd), WM_SETICON, index, handle
+                        )
+        except Exception:
+            pass
+    return True
 # --- Garbage collector policy ---
 # ChessBotV allocates a lot of short-lived objects per frame (arrow sample
 # vectors, cached-surface keys, poll result dicts). CPython's cyclic GC runs
@@ -150,6 +265,9 @@ pygame.display.set_caption("ChessBotV Rewrite")
 # so cyclic collection is disabled here and performed explicitly from the
 # main loop on a slow, fixed cadence instead (see ``_maintenance_collect``).
 _GC_MAINTENANCE_SECONDS = 4.0
+
+
+_window_icon_applied = False
 
 
 def _maintenance_collect(force=False):
@@ -166,6 +284,8 @@ def _maintenance_collect(force=False):
 _gc_last_collect_at = time.monotonic()
 
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
+# The window must exist before an icon can be attached to it.
+_apply_window_icon()
 font_large = pygame.font.SysFont("segoeui", 24, bold=True)
 font_small = pygame.font.SysFont("segoeui", 18)
 font_tiny = pygame.font.SysFont("segoeui", 15)
@@ -1310,7 +1430,8 @@ AUTOPLAY_RESYNC_RETRY_SECONDS = 1.5
 # real error instead of spinning forever on an unreadable board.
 AUTOPLAY_SCAN_RETRY_LIMIT = 3
 # Bullet Auto-Play: fastest Auto-play preset. Zero poll delay, fast drags,
-# and a bounded think: search to depth 18 but stop at 3 s, whichever first.
+# and a bounded think: a depth-first search (18 until the Depth card is
+# changed) that also stops at 3 s, whichever comes first.
 BULLET_AUTOPLAY_DEPTH = 18
 BULLET_AUTOPLAY_MOVETIME_MS = 3000
 BULLET_AUTOPLAY_MOVETIME_SECONDS = 3.0
@@ -1332,13 +1453,26 @@ def _autoplay_bullet_enabled():
 
 
 def _autoplay_bullet_depth():
-    """Bullet target depth: 18, capped by the Depth Limit like normal."""
+    """Bullet target depth: the saved Auto-play depth, capped by the limit.
+
+    Bullet Auto-Play used to pin the search to a fixed depth 18, which made
+    the Depth control in its own card read-only - there was no way to ask
+    for a deeper or shallower search short of turning Bullet mode off. It
+    still defaults to 18 the first time Bullet is used, but the saved value
+    always wins, so the Depth card stays editable exactly like it is for
+    normal Auto-Play. The 3 s ``movetime`` cap is unaffected.
+    """
     try:
         limit = int(globals().get("ANALYSIS_DEPTH", config.get("depth", 25)))
     except Exception:
         limit = 25
     limit = max(1, limit)
-    return max(1, min(int(BULLET_AUTOPLAY_DEPTH), limit))
+    try:
+        chosen = int(autoplay_depth)
+    except Exception:
+        chosen = BULLET_AUTOPLAY_DEPTH
+    chosen = max(AUTOPLAY_DEPTH_MIN, min(int(chosen), AUTOPLAY_DEPTH_MAX))
+    return max(1, min(chosen, limit))
 
 
 def _autoplay_poll_seconds():
@@ -2666,6 +2800,8 @@ def update_global_anims():
         board_detection_dialog_anim = min(1.0, board_detection_dialog_anim + 0.12)
     else:
         board_detection_dialog_anim = max(0.0, board_detection_dialog_anim - 0.12)
+    # The Edit board menu owns its own distinct open and close curves.
+    update_edit_board_animation()
     if show_autoplay_side_dialog:
         autoplay_side_dialog_anim = min(1.0, autoplay_side_dialog_anim + 0.12)
     else:
@@ -11513,7 +11649,7 @@ _GUI_SECTIONS = [
         "Advisor",
         [
             ("autoplay_instant_checking", "Faster Advisor", "toggle", "Zero screenshot delay in Advisor/Auto-Play; ideal for bullet"),
-            ("autoplay_bullet_mode", "Bullet Auto-Play", "toggle", "Fastest Auto-Play: no poll delay, fast drags, 3s think or depth 18"),
+            ("autoplay_bullet_mode", "Bullet Auto-Play", "toggle", "Fastest Auto-Play: no poll delay, fast drags, 3s think or the saved depth"),
             ("gui_combined_mode", "Combined Mode", "toggle", "Combine Auto-Play and Advisor Mode into a single toggle"),
         ],
     ),
@@ -19254,6 +19390,11 @@ def handle_board_detection_key(key):
 
 
 # --- Toggle rows / Analysis page ---
+# Gap between a toggle row's subtitle and its 2 px border. Enough that the
+# descenders of "next scan" clear the border instead of touching it.
+TOGGLE_ROW_SUBTITLE_PADDING = 7
+
+
 def draw_toggle_row(screen, rect, label, subtitle, on, anim, hovered):
     """Card row with a sliding on/off pill on the right."""
     bg = (78, 78, 118) if hovered else (58, 58, 68)
@@ -19266,7 +19407,21 @@ def draw_toggle_row(screen, rect, label, subtitle, on, anim, hovered):
     screen.blit(title_s, (rect.x + 18, ty))
     if subtitle and big:
         sub_s = font_tiny.render(subtitle, True, TEXT_MUTED)
-        screen.blit(sub_s, (rect.x + 18, rect.y + 52))
+        # Centre the subtitle in the band between the title and the bottom
+        # border instead of pinning it to a fixed y+52. That fixed offset
+        # left barely a pixel of slack under a 70 px card, so the text
+        # crowded the border and the descenders nearly touched it. Centring
+        # keeps an even gap top and bottom at any card height.
+        title_bottom = ty + title_s.get_height()
+        band_top = title_bottom
+        band_bottom = rect.bottom - TOGGLE_ROW_SUBTITLE_PADDING
+        sub_y = int(
+            round(
+                band_top
+                + (band_bottom - band_top - sub_s.get_height()) / 2.0
+            )
+        )
+        screen.blit(sub_s, (rect.x + 18, sub_y))
     # pill + knob
     pill_w, pill_h = 54, 28
     pill = pygame.Rect(rect.right - 18 - pill_w, rect.centery - pill_h // 2, pill_w, pill_h)
@@ -21825,13 +21980,9 @@ def _draw_game_review_button(screen, rect, hovered):
     subtitle = font_small.render(subtitle_text, True, (222, 226, 255))
     screen.blit(subtitle, (visual.x + 104, visual.y + 50))
 
-    for index, rating in enumerate(GAME_REVIEW_RATINGS):
-        draw_game_review_rating_icon(
-            screen,
-            rating,
-            (visual.x + 109 + index * 19, visual.bottom - 17),
-            18,
-        )
+    # The move-classification badges used to sit here, fanned out beside the
+    # Depth pill. They were decorative noise on a button whose job is simply
+    # "open Game Review", so they are gone; the pill stays.
     pill = pygame.Rect(visual.x + 316, visual.bottom - 30, 96, 24)
     pygame.draw.rect(screen, (255, 209, 92), pill, border_radius=12)
     pygame.draw.rect(screen, (146, 104, 28), pill, 1, border_radius=12)
@@ -23505,6 +23656,21 @@ def draw_polished_always_on_top_toggle(screen, rect, on, anim, hovered):
     return pill
 
 
+# True while the Auto-Move depth slider is being dragged. Tracked globally
+# so the drag keeps following the cursor outside the narrow track instead of
+# stopping the moment the pointer strays a few pixels.
+auto_move_depth_dragging = False
+
+
+def _auto_move_depth_from_x(mouse_x, offset_x=0, offset_y=0):
+    """Depth 0..40 for a horizontal position on the Auto-Move slider."""
+    _row, track, _value, _unused = get_auto_move_depth_rects(offset_x, offset_y)
+    if track.width <= 0:
+        return None
+    fraction = (mouse_x - track.x) / float(track.width)
+    return int(round(max(0.0, min(1.0, fraction)) * 40))
+
+
 def get_auto_move_toggle_rect(offset_x=0, offset_y=0):
     """The Auto-Move card on the Auto-Play page, or an inert off-screen rect."""
     return _autoplay_page_card_rect("auto_move", offset_x, offset_y) or (
@@ -24420,19 +24586,9 @@ def draw_polished_analysis_settings_button(screen, rect, hovered):
     screen.blit(subtitle_shadow, subtitle_rect.move(0, 1))
     screen.blit(subtitle, subtitle_rect)
 
-    # Right-hand detail: all eleven coach badges in a compact 4 x 3 cluster.
-    for index, rating in enumerate(GAME_REVIEW_RATINGS):
-        col = index % 4
-        row = index // 4
-        draw_game_review_rating_icon(
-            screen,
-            rating,
-            (
-                visual_rect.right - 104 + col * 18,
-                visual_rect.centery - 15 + row * 15,
-            ),
-            14,
-        )
+    # The eleven coach badges that used to form a 4 x 3 cluster on the right
+    # are removed: they repeated the Game Review page's own legend and made
+    # this navigation row look like a statistics readout.
     if review_live:
         live_dot = (visual_rect.right - 112, visual_rect.y + 8)
         live_radius = 3 + int(round(hover_amount))
@@ -24931,11 +25087,13 @@ def _draw_autoplay_depth_card(screen, rect, mouse_pos, offset_x=0, offset_y=0):
         "Bullet search" if bullet else "Search depth", True, TEXT_COLOR
     )
     screen.blit(title_s, (rect.x + 16, rect.y + 9))
-    if bullet:
+    if bullet and capped:
         detail = (
-            f"Pinned to depth {effective} and a 3 s cap while Bullet "
-            "Auto-Play is on."
+            f"Saved {stored}, capped to {effective} by the Depth Limit "
+            "(3 s max while Bullet is on)."
         )
+    elif bullet:
+        detail = f"Plays at depth {effective} with a 3 s cap while Bullet is on."
     elif capped:
         detail = f"Saved {stored}, capped to {effective} by the Depth Limit."
     else:
@@ -24948,7 +25106,9 @@ def _draw_autoplay_depth_card(screen, rect, mouse_pos, offset_x=0, offset_y=0):
     mouse_x, mouse_y = mouse_pos or (-9999, -9999)
     accent = (255, 197, 110) if (bullet or capped) else TEXT_ACCENT
     for symbol, button in (("−", rects["minus"]), ("+", rects["plus"])):
-        button_hovered = (not bullet) and button.collidepoint(mouse_x, mouse_y)
+        # Bullet no longer locks the stepper: it is the same control as the
+        # normal Auto-Play depth, only with a 3 s cap alongside it.
+        button_hovered = button.collidepoint(mouse_x, mouse_y)
         pygame.draw.rect(
             screen,
             BUTTON_HOVER_COLOR if button_hovered else (48, 48, 60),
@@ -24962,14 +25122,12 @@ def _draw_autoplay_depth_card(screen, rect, mouse_pos, offset_x=0, offset_y=0):
             1,
             border_radius=6,
         )
-        symbol_s = font_small.render(
-            symbol, True, TEXT_COLOR if not bullet else TEXT_MUTED
-        )
+        symbol_s = font_small.render(symbol, True, TEXT_COLOR)
         screen.blit(symbol_s, symbol_s.get_rect(center=button.center))
     value_box = rects["value"]
     pygame.draw.rect(screen, (25, 25, 34), value_box, border_radius=6)
     pygame.draw.rect(screen, MENU_BORDER_COLOR, value_box, 1, border_radius=6)
-    value_text = f"{stored}>{effective}" if (capped and not bullet) else str(effective)
+    value_text = f"{stored}>{effective}" if capped else str(effective)
     value_s = font_tiny.render(
         _elide_text(value_text, font_tiny, value_box.width - 6), True, accent
     )
@@ -25040,6 +25198,8 @@ def _draw_vision_model_selector(screen, mouse_pos, offset_x=0, offset_y=0):
 # The page is one scrolling column of grouped cards. Every card is measured by
 # ``_autoplay_page_layout`` and the draw/click paths both read that table, so
 # geometry can never drift between what is drawn and what is clickable.
+# Gap between the Board Detection card's live status line and its border.
+BD_CARD_STATUS_PADDING = 10
 AUTOPLAY_PAGE_TOP = 82
 AUTOPLAY_SECTION_GAP = 10
 # Section headings are a title plus a right-aligned sentence on a shared
@@ -25061,7 +25221,7 @@ AUTOPLAY_PAGE_SECTIONS = (
             ("advisor", 38),
             ("auto_move", 74),
             ("auto_move_colour", 98),
-            ("board_detection", 72),
+            ("board_detection", 84),
         ),
     ),
     (
@@ -25077,8 +25237,8 @@ AUTOPLAY_PAGE_SECTIONS = (
         "Board vision",
         "How captured squares are recognised",
         (
-            ("use_package", 70),
-            ("vision_model", 72),
+            ("use_package", 76),
+            ("vision_model", 76),
         ),
     ),
 )
@@ -25454,6 +25614,24 @@ def draw_autoplay_settings_content(screen, offset_x=0, offset_y=0):
         _am_row, _am_track, _am_val, _ = get_auto_move_depth_rects(offset_x, offset_y)
         _am_frac = max(0.0, min(1.0, float(auto_move_depth) / 40.0))
         _am_fill = int(round(_am_track.width * _am_frac))
+        # A hover/drag halo makes it obvious that the slider is its own
+        # control and not part of the Auto-Move on/off card behind it.
+        _am_mx, _am_my = pygame.mouse.get_pos()
+        _am_hot = bool(
+            idle
+            and (
+                globals().get("auto_move_depth_dragging", False)
+                or _am_track.inflate(10, 24).collidepoint(_am_mx, _am_my)
+                or _am_val.inflate(6, 10).collidepoint(_am_mx, _am_my)
+            )
+        )
+        if _am_hot:
+            pygame.draw.rect(
+                screen,
+                (44, 48, 66),
+                _am_track.inflate(12, 18),
+                border_radius=9,
+            )
         pygame.draw.rect(screen, (36, 38, 48), _am_track, border_radius=3)
         if _am_fill > 0:
             pygame.draw.rect(
@@ -25462,8 +25640,12 @@ def draw_autoplay_settings_content(screen, offset_x=0, offset_y=0):
                 (_am_track.x, _am_track.y, _am_fill, _am_track.height),
                 border_radius=3,
             )
+        _am_knob = (_am_track.x + _am_fill, _am_track.centery)
         pygame.draw.circle(
-            screen, (235, 240, 255), (_am_track.x + _am_fill, _am_track.centery), 7
+            screen,
+            (150, 170, 255) if _am_hot else (235, 240, 255),
+            _am_knob,
+            8 if _am_hot else 7,
         )
         pygame.draw.rect(screen, (42, 44, 56), _am_val, border_radius=7)
         pygame.draw.rect(screen, MENU_BORDER_COLOR, _am_val, 1, border_radius=7)
@@ -25517,10 +25699,10 @@ def draw_autoplay_settings_content(screen, offset_x=0, offset_y=0):
         bd_sub = font_tiny.render(
             "Find a chessboard in another window", True, TEXT_MUTED
         )
-        screen.blit(bd_sub, (bd_rect.x + 16, bd_rect.y + 36))
+        screen.blit(bd_sub, (bd_rect.x + 16, bd_rect.y + 34))
         _draw_board_detection_button(
             screen,
-            pygame.Rect(bd_rect.right - 132, bd_rect.y + 20, 114, 34),
+            pygame.Rect(bd_rect.right - 132, bd_rect.y + 18, 114, 34),
             "Working..." if board_detection_running else "Detect",
             enabled=not board_detection_running,
             primary=True,
@@ -25542,10 +25724,14 @@ def draw_autoplay_settings_content(screen, offset_x=0, offset_y=0):
             True,
             bd_colour,
         )
-        screen.blit(
-            bd_status_s,
-            (bd_rect.x + 16, bd_rect.bottom - bd_status_s.get_height() - 8),
+        # Keep the status clear of both the subtitle above and the border
+        # below: the old `bottom - height - 8` sat one line below the
+        # subtitle with no gap, so a long detection summary looked glued on.
+        bd_status_y = max(
+            bd_rect.y + 56,
+            bd_rect.bottom - bd_status_s.get_height() - BD_CARD_STATUS_PADDING,
         )
+        screen.blit(bd_status_s, (bd_rect.x + 16, bd_status_y))
 
         # --- Auto-play -------------------------------------------------------
         autoplay_rect = card_rect("autoplay")
@@ -34044,6 +34230,7 @@ def handle_menu_click(mx, my):
     global menu_anim_closing, settings_menu_state, menu_transition_direction
     global current_theme, images, theme_scroll_offset, settings_menu_target
     global engine_slider_dragging, restart_requested
+    global auto_move_depth_dragging
     global show_auto_color_dialog, auto_color_dialog_anim
     global training_action
 
@@ -34084,6 +34271,21 @@ def handle_menu_click(mx, my):
         if not config.get("gui_combined_mode", 0) and get_advisor_toggle_rect().collidepoint(mx, my):
             toggle_advisor()
             return True
+        # Auto-Move's card owns two separate controls: the on/off toggle and
+        # the depth slider with its value chip. The slider used to be tested
+        # *after* the card, so every drag on it hit the toggle first and
+        # flipped Auto-Move instead of setting a depth. Inner controls win.
+        _depth_row, depth_track, _depth_value, _depth_unused = (
+            get_auto_move_depth_rects()
+        )
+        depth_track = depth_track.inflate(10, 24)
+        depth_value = _depth_value.inflate(6, 10)
+        if depth_track.collidepoint(mx, my) or depth_value.collidepoint(mx, my):
+            target = _auto_move_depth_from_x(mx)
+            if target is not None:
+                set_auto_move_depth(target)
+                auto_move_depth_dragging = True
+            return True
         if get_auto_move_toggle_rect().collidepoint(mx, my):
             if auto_move_enabled:
                 set_auto_move(False)
@@ -34092,13 +34294,6 @@ def handle_menu_click(mx, my):
                 # a colour is chosen in the dialog.
                 show_auto_color_dialog = True
                 auto_color_dialog_anim = 0.0
-            return True
-        _depth_row, depth_track, _depth_value, _depth_unused = (
-            get_auto_move_depth_rects()
-        )
-        if depth_track.inflate(8, 20).collidepoint(mx, my):
-            _frac = max(0.0, min(1.0, (mx - depth_track.x) / max(1.0, float(depth_track.width))))
-            set_auto_move_depth(int(round(_frac * 40)))
             return True
         if auto_move_enabled:
             for color, rect in get_auto_move_color_rects().items():
@@ -34155,12 +34350,10 @@ def handle_menu_click(mx, my):
             return True
         autoplay_depth_rects = get_autoplay_depth_rects()
         if autoplay_depth_rects["minus"].collidepoint(mx, my):
-            if not _autoplay_bullet_enabled():
-                _adjust_autoplay_depth(-1)
+            _adjust_autoplay_depth(-1)
             return True
         if autoplay_depth_rects["plus"].collidepoint(mx, my):
-            if not _autoplay_bullet_enabled():
-                _adjust_autoplay_depth(1)
+            _adjust_autoplay_depth(1)
             return True
         if autoplay_depth_rects["outer"].collidepoint(mx, my):
             # The label/value part of the stepper is a control surface,
@@ -34278,6 +34471,16 @@ def handle_menu_click(mx, my):
 
 
 show_edit_board_dialog = False
+# Edit-board menu choreography. ``_edit_board_presence`` is the 0..1 value the
+# draw code scales/fades with; ``_edit_board_anim_direction`` distinguishes an
+# opening entrance from a closing exit so the two can look different rather
+# than being one curve played backwards. ``_edit_board_closing`` keeps the
+# dialog on screen (and inert) until the exit has actually finished.
+_edit_board_presence = 0.0
+_edit_board_anim_direction = "none"  # "none" | "opening" | "closing"
+_edit_board_closing = False
+EDIT_BOARD_OPEN_SPEED = 0.16
+EDIT_BOARD_CLOSE_SPEED = 0.20
 _edit_board_state = None
 _edit_board_drag_piece = None
 _edit_board_drag_from_sq = None
@@ -34294,6 +34497,91 @@ def _read_clipboard_text():
         return str(_txt)
     except Exception:
         return ""
+
+
+def open_edit_board_menu():
+    """Begin the Edit board menu's opening entrance."""
+    global show_edit_board_dialog, _edit_board_closing
+    global _edit_board_anim_direction
+    if show_edit_board_dialog and not _edit_board_closing:
+        return False
+    show_edit_board_dialog = True
+    _edit_board_closing = False
+    _edit_board_anim_direction = "opening"
+    return True
+
+
+def close_edit_board_menu():
+    """Begin the Edit board menu's closing exit.
+
+    The dialog stays visible (but stops accepting clicks, see
+    :func:`edit_board_menu_is_closing`) until the exit animation finishes, so
+    Apply/Cancel do not make the panel vanish in a single frame.
+    """
+    global _edit_board_closing, _edit_board_anim_direction
+    if not show_edit_board_dialog or _edit_board_closing:
+        return False
+    _edit_board_closing = True
+    _edit_board_anim_direction = "closing"
+    return True
+
+
+def edit_board_menu_is_closing():
+    """Whether the Edit board menu is playing its exit (ignore clicks)."""
+    return bool(_edit_board_closing)
+
+
+def _edit_board_presentation():
+    """``(progress, scale, alpha, y_offset)`` for the current Edit frame.
+
+    Opening is a cubic-out arrival: the panel rises the last few pixels and
+    settles quickly. Closing is a cubic-in departure on a *different* curve
+    with a smaller scale change and a slower fade, so dismissing the menu
+    reads as a deliberate exit instead of the entrance rewound.
+    """
+    progress = max(0.0, min(1.0, float(_edit_board_presence)))
+    if _edit_board_anim_direction == "closing":
+        eased = progress * progress * progress            # cubic-in
+        scale = 0.94 + 0.06 * eased
+        alpha = int(255 * (eased ** 0.85))
+        offset_y = int(round((1.0 - eased) * 12))
+    else:
+        eased = 1.0 - (1.0 - progress) ** 3               # cubic-out
+        scale = 0.90 + 0.10 * eased
+        alpha = int(255 * min(1.0, eased * 1.35))
+        offset_y = int(round((1.0 - eased) * 18))
+    return progress, scale, alpha, offset_y
+
+
+def update_edit_board_animation():
+    """Advance the Edit board menu's entrance/exit by one frame."""
+    global _edit_board_presence, _edit_board_closing
+    global _edit_board_anim_direction
+    if show_edit_board_dialog:
+        if _edit_board_closing:
+            _edit_board_presence = max(
+                0.0, _edit_board_presence - EDIT_BOARD_CLOSE_SPEED
+            )
+            if _edit_board_presence <= 0.0:
+                _edit_board_presence = 0.0
+                _edit_board_closing = False
+                _edit_board_anim_direction = "none"
+                globals()["show_edit_board_dialog"] = False
+        else:
+            _edit_board_presence = min(
+                1.0, _edit_board_presence + EDIT_BOARD_OPEN_SPEED
+            )
+            if _edit_board_presence >= 1.0:
+                _edit_board_presence = 1.0
+                _edit_board_anim_direction = "none"
+    elif _edit_board_presence > 0.0:
+        # Defensive: a direct ``show_edit_board_dialog = False`` elsewhere
+        # still gets an exit instead of a one-frame pop.
+        _edit_board_closing = True
+        _edit_board_anim_direction = "closing"
+        _edit_board_presence = max(
+            0.0, _edit_board_presence - EDIT_BOARD_CLOSE_SPEED
+        )
 
 
 def draw_edit_board_button(screen, mouse_pos):
@@ -34345,8 +34633,37 @@ def _pkey_to_piece(pkey):
 def draw_edit_board_dialog(screen):
     if not show_edit_board_dialog or _edit_board_state is None:
         return
-    screen.blit(_dialog_dim_surface(165), (0, 0))
+    progress, scale, alpha, offset_y = _edit_board_presentation()
+    if progress <= 0.0:
+        return
+    # Draw the settled panel onto one transparent layer, then scale/fade the
+    # whole layer. Scaling each element separately would make the board
+    # squares drift apart as the panel grows in.
+    layer = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+    screen.blit(_dialog_dim_surface(int(165 * progress)), (0, 0))
+    _draw_edit_board_dialog_body(layer, offset_y)
+    if scale < 0.999:
+        scaled = pygame.transform.smoothscale(
+            layer,
+            (max(1, int(WIDTH * scale)), max(1, int(HEIGHT * scale))),
+        )
+        if alpha < 255:
+            scaled.set_alpha(alpha)
+        screen.blit(scaled, scaled.get_rect(center=(WIDTH // 2, HEIGHT // 2)))
+    else:
+        if alpha < 255:
+            layer.set_alpha(alpha)
+        screen.blit(layer, (0, 0))
+
+
+def _draw_edit_board_dialog_body(screen, offset_y=0):
+    """The settled Edit-board panel; ``offset_y`` rides it into place."""
     panel, sq, board_rect, top_palette, bot_palette, btns = _edit_board_layout()
+    panel = panel.move(0, offset_y)
+    board_rect = board_rect.move(0, offset_y)
+    top_palette = [(px, py + offset_y, pk) for px, py, pk in top_palette]
+    bot_palette = [(px, py + offset_y, pk) for px, py, pk in bot_palette]
+    btns = {key: rect.move(0, offset_y) for key, rect in btns.items()}
     pygame.draw.rect(screen, (42, 44, 54), panel, border_radius=12)
     pygame.draw.rect(screen, (110, 125, 165), panel, 2, border_radius=12)
 
@@ -35621,8 +35938,9 @@ def main():
     global menu_anim_progress, menu_anim_opening, menu_anim_closing
     global _history_hold_dir, _history_hold_start_ms, _history_hold_last_step_ms
     global _side_panel_history_scroll
-    global show_edit_board_dialog, _edit_board_state, _edit_board_drag_piece, _edit_board_drag_from_sq, _edit_board_status
+    global _edit_board_state, _edit_board_drag_piece, _edit_board_drag_from_sq, _edit_board_status
     global menu_transition_direction, engine_thread, promotion_pending, restart_requested, engine_slider_dragging
+    global auto_move_depth_dragging
     global show_newgame_confirm, confirm_anim, board_flipped, board_ox_current, eval_bar_x_current, board_ox_target, eval_bar_x_target, board_anim_t, eval_bar_side
     global engine_draft, engine_slider_display, engine_has_changes
     global show_game_over, game_over_anim, game_over_seen_key
@@ -37395,6 +37713,10 @@ def main():
                 mx, my = event.pos
 
                 if show_edit_board_dialog and _edit_board_state is not None:
+                    if edit_board_menu_is_closing():
+                        # The panel is fading out; swallow clicks until the
+                        # exit finishes so Apply/Cancel cannot fire twice.
+                        continue
                     _panel, _sq, _brect, _top_p, _bot_p, _btns = _edit_board_layout()
                     if _btns["clear"].collidepoint(mx, my):
                         _edit_board_state.clear_board()
@@ -37431,9 +37753,9 @@ def main():
                         selected_sq = None
                         dragging = False
                         engine_thread.update_position(board)
-                        show_edit_board_dialog = False
+                        close_edit_board_menu()
                     elif _btns["cancel"].collidepoint(mx, my):
-                        show_edit_board_dialog = False
+                        close_edit_board_menu()
                     elif _brect.collidepoint(mx, my):
                         _f = (mx - _brect.x) // _sq
                         _r = (my - _brect.y) // _sq
@@ -37455,7 +37777,7 @@ def main():
                     _edit_board_drag_piece = None
                     _edit_board_drag_from_sq = None
                     _edit_board_status = ""
-                    show_edit_board_dialog = True
+                    open_edit_board_menu()
                     continue
 
                 if not settings_menu_open and mx >= SIDE_PANEL_X:
@@ -37659,6 +37981,8 @@ def main():
                     continue
                 if engine_slider_dragging is not None:
                     engine_slider_dragging = None
+                if auto_move_depth_dragging:
+                    auto_move_depth_dragging = False
                 mx, my = event.pos
                 menu_active = (
                     menu_anim_progress > 0
@@ -37714,6 +38038,10 @@ def main():
                         set_engine_slider_value(engine_slider_dragging, event.pos[0], track_rect)
                     except ValueError:
                         engine_slider_dragging = None
+                elif auto_move_depth_dragging:
+                    target = _auto_move_depth_from_x(event.pos[0])
+                    if target is not None and target != auto_move_depth:
+                        set_auto_move_depth(target)
 
             elif event.type == pygame.MOUSEWHEEL:
                 if show_board_detection_dialog:

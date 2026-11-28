@@ -62,10 +62,23 @@ class BulletAutoplayTests(unittest.TestCase):
         self.assertEqual(namespace["BULLET_AUTOPLAY_MOVETIME_MS"], 3000)
         self.assertEqual(namespace["BULLET_AUTOPLAY_MOVETIME_SECONDS"], 3.0)
 
-    def test_bullet_depth_is_eighteen(self):
+    def test_bullet_uses_the_saved_depth(self):
+        """Bullet must not pin depth 18: the Depth card stays editable."""
         self.enable()
-        self.assertEqual(namespace["_autoplay_bullet_depth"](), 18)
-        self.assertEqual(namespace["get_autoplay_depth"](), 18)
+        self.assertEqual(namespace["_autoplay_bullet_depth"](), 20)
+        self.assertEqual(namespace["get_autoplay_depth"](), 20)
+
+    def test_editing_depth_takes_effect_while_bullet_is_on(self):
+        self.enable()
+        # Below the Depth Limit (25) the saved value is used verbatim...
+        namespace["autoplay_depth"] = 22
+        self.assertEqual(namespace["_autoplay_bullet_depth"](), 22)
+        self.assertEqual(namespace["get_autoplay_depth"](), 22)
+        namespace["autoplay_depth"] = 9
+        self.assertEqual(namespace["get_autoplay_depth"](), 9)
+        # ...and above it the limit still wins.
+        namespace["autoplay_depth"] = 27
+        self.assertEqual(namespace["get_autoplay_depth"](), 25)
 
     def test_bullet_depth_stays_capped_by_depth_limit(self):
         self.enable()
@@ -73,14 +86,23 @@ class BulletAutoplayTests(unittest.TestCase):
         self.assertEqual(namespace["_autoplay_bullet_depth"](), 12)
         self.assertEqual(namespace["get_autoplay_depth"](), 12)
 
-    def test_saved_depth_returns_when_bullet_is_off(self):
+    def test_saved_depth_applies_in_both_modes(self):
         self.enable()
-        self.assertEqual(namespace["get_autoplay_depth"](), 18)
+        self.assertEqual(namespace["get_autoplay_depth"](), 20)
         self.enable(False)
         self.assertEqual(namespace["get_autoplay_depth"](), 20)
         namespace["config"]["autoplay_depth"] = 33
         namespace["autoplay_depth"] = 33
         self.assertEqual(namespace["get_autoplay_depth"](), 25)
+
+    def test_bullet_falls_back_to_eighteen_without_a_saved_depth(self):
+        """18 is still the default the first time Bullet is used."""
+        self.enable()
+        saved = namespace.pop("autoplay_depth")
+        try:
+            self.assertEqual(namespace["_autoplay_bullet_depth"](), 18)
+        finally:
+            namespace["autoplay_depth"] = saved
 
     def test_bullet_polls_without_delay(self):
         self.assertAlmostEqual(namespace["_autoplay_poll_seconds"](), 0.05)
@@ -106,7 +128,11 @@ class BulletAutoplayTests(unittest.TestCase):
         self.assertEqual(namespace["autoplay_depth_wait_label"](), "depth 20")
         self.enable()
         self.assertEqual(
-            namespace["autoplay_depth_wait_label"](), "Bullet depth 18 or 3s"
+            namespace["autoplay_depth_wait_label"](), "Bullet depth 20 or 3s"
+        )
+        namespace["autoplay_depth"] = 12
+        self.assertEqual(
+            namespace["autoplay_depth_wait_label"](), "Bullet depth 12 or 3s"
         )
 
     def test_gui_settings_expose_the_toggle(self):
